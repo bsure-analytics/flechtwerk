@@ -180,6 +180,93 @@ await Flechtwerk.of(
 ).run()
 ```
 
+## Polling a Source Less Often Than You Check
+
+A cycle loop always starts with a poll. The runner keeps no memory of when it
+last polled, so `poll_interval` counts from the moment the loop started. A
+process start polls every owned config at once, and so does every token
+assignment in a [scaled-out](#scaling-out) stage. A rolling deploy therefore
+polls again immediately, and a crash-looping pod polls at its back-off pace: in
+Kubernetes that is every 5 minutes at most, no matter how long `poll_interval`
+is. For a cheap source this is harmless. For an expensive or rate-limited one
+polled every few hours or once a day, each restart costs a full extra round of
+calls.
+
+Your `State` does remember. It is restored from the changelog before the first
+poll of every assignment, so keep the time of the last completed poll in it.
+`poll` can then check whether the source is due before calling it:
+
+```python
+from collections.abc import AsyncIterator
+from datetime import datetime, timedelta, timezone
+
+from flechtwerk import Config, Event, extractor, Message, State
+from flechtwerk.attribute import Attribute, DATETIME, STR
+
+CURSOR = Attribute("cursor", STR)
+NAME = Attribute("name", STR)
+POLLED_AT = Attribute("polled_at", DATETIME)
+"""When the last COMPLETED poll started."""
+EVERY = timedelta(hours=6)
+
+@extractor(config_topics=["my-config"])
+async def poll(config: Config, state: State) -> AsyncIterator[Message | State]:
+    now = datetime.now(timezone.utc)
+    if (last := state.get(POLLED_AT)) is not None and now < last + EVERY:
+        return                                    # not due: no source call, no transaction
+    async for items, cursor in fetch_pages(config, state.get(CURSOR)):  # your API call
+        for item in items:
+            yield Message(key=config[NAME], topic="my-extract", value=Event.wrap(item))
+        state = State({**state, CURSOR: cursor})
+        yield state                               # page boundary, still the old stamp
+    yield State({**state, POLLED_AT: now})        # completed: stamp it
+```
+
+`poll_interval` now only sets how often the runner checks, and so how late a
+due poll may start. Set it to the delay you can accept (a few minutes, say).
+`EVERY` is how often the source is actually polled. The check is cheap: a
+config that is not due costs one state read, and since the runner begins
+transactions lazily, it also costs no Kafka round-trips.
+
+The check survives every way the process can lose track of time:
+
+- **Restarts and handovers** find the stamp in the restored state and wait for
+  the rest of the interval.
+- **Downtime past the due time** is made up exactly once: the first cycle after
+  startup polls the overdue config, and then the interval runs again.
+- **A crashed or cancelled poll** never committed its stamp, so the next run
+  polls again. That is the [let-it-crash](../concepts/index.md) recovery working
+  as intended, paced by the orchestrator's back-off.
+- **An interrupted backfill** resumes as soon as its config is polled again.
+  The stamp only goes into the final `State` yield, so intermediate pages keep
+  the old one, and the next owner sees a poll that is still due and continues
+  from the committed cursor.
+
+Each completed poll writes one changelog record, because the stamp always
+changes. Compaction keeps only the latest, so this is negligible at intervals
+long enough to need the check. If your cursor already is a timestamp, such as
+"fetched through day D", it can serve as the stamp, and `poll` returns early
+when the next window has not closed yet.
+
+!!! tip "Per-config intervals and calendar schedules"
+
+    The interval is yours, so it can come from the config record. Store it as
+    an `INT` number of seconds on the `Config` if different poll targets need
+    different cadences. For a calendar schedule ("after the upstream's nightly
+    export at 06:00"), keep a cron expression on the config and check it with
+    a library such as [croniter](https://pypi.org/project/croniter/): the
+    config is due when the next run after `POLLED_AT` is not in the future.
+    Unlike a scheduler that only knows the current time, this catches up a
+    run missed during downtime instead of skipping it.
+
+Why not in the framework? Whether a source is due depends on its history, and
+only your `State` survives a restart. A schedule kept in the runner, whether an
+interval or a cron expression, would have to choose between polling again after
+every restart and silently skipping runs missed while the process was down. It
+would also delay the resumption of an interrupted backfill until the next
+scheduled run. [MQTT extractors](mqtt.md) do not need any of this: they are
+push-driven and stateless, and an extra cycle only drains an empty buffer.
+
 ## Scaling Out
 
 An extractor scales by replica count alone — there is no mode to configure.
