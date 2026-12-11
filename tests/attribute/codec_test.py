@@ -9,7 +9,23 @@ from zoneinfo import TZPATH, ZoneInfo
 import pytest
 
 import flechtwerk.attribute as package
-from flechtwerk.attribute import ANY, BYTES, DATE, DATETIME, DECIMAL, DICT, LIST, SET, TIME, ZONE_INFO, Attribute, Codec, Record, codec
+from flechtwerk.attribute import (
+    ANY,
+    BYTES,
+    DATE,
+    DATETIME,
+    DECIMAL,
+    DICT,
+    LIST,
+    SET,
+    TIME,
+    TIMEDELTA,
+    ZONE_INFO,
+    Attribute,
+    Codec,
+    Record,
+    codec,
+)
 
 
 def test_datetime_from_iso_utc_round_trip():
@@ -165,9 +181,8 @@ def test_time_rejects_timedelta():
 
 
 def test_any_rejects_timedelta():
-    """ANY similarly does not magically dispatch timedelta — the framework
-    stays strict so a domain-specific shape doesn't silently get treated as
-    time-of-day. Callers convert at their own boundary."""
+    """ANY does not dispatch timedelta — its ISO 8601 wire form would read
+    back as plain text, so a duration needs an explicit `TIMEDELTA` attribute."""
     import pytest
 
     with pytest.raises(TypeError, match="no encoder for timedelta"):
@@ -417,13 +432,100 @@ def test_any_rejects_decimal():
         ANY.encode(Decimal("1.5"))
 
 
+@pytest.mark.parametrize(("wire", "value"), [
+    ("PT0S", timedelta(0)),
+    ("PT0.000001S", timedelta(microseconds=1)),
+    ("PT0.5S", timedelta(milliseconds=500)),
+    ("PT1M", timedelta(minutes=1)),
+    ("PT1M30S", timedelta(seconds=90)),
+    ("PT1H", timedelta(hours=1)),
+    ("P1D", timedelta(days=1)),
+    ("P1DT2H3M4.0005S", timedelta(days=1, hours=2, minutes=3, seconds=4, microseconds=500)),
+    ("P30D", timedelta(days=30)),
+    ("-PT1M30S", timedelta(seconds=-90)),
+    ("-P1DT0.000001S", -timedelta(days=1, microseconds=1)),
+])
+def test_timedelta_round_trips_the_canonical_wire_form_exactly(wire, value):
+    assert TIMEDELTA.decode(wire) == value
+    assert TIMEDELTA.encode(value) == wire
+
+
+@pytest.mark.parametrize(("wire", "canonical"), [
+    ("-PT0S", "PT0S"),
+    ("P0D", "PT0S"),
+    ("PT0.500S", "PT0.5S"),
+    ("PT1M30.000S", "PT1M30S"),
+    ("PT24H", "P1D"),
+    ("PT60M", "PT1H"),
+    ("PT90S", "PT1M30S"),
+    ("PT86400S", "P1D"),
+    ("P0DT1H0M0S", "PT1H"),
+])
+def test_timedelta_accepts_every_spelling_and_encodes_the_canonical_one(wire, canonical):
+    """Unlike `DECIMAL`, the decoder is not injective — durations are typed by
+    people, and `PT24H` is as legitimate as `P1D`."""
+    assert TIMEDELTA.encode(TIMEDELTA.decode(wire)) == canonical
+
+
+@pytest.mark.parametrize("wire", [
+    "", "P", "PT", "-P", "P1DT", "T1H", "1H", "PT1H2D",
+    "P1Y", "P1M", "P1W", "P1Y2M3DT4H",
+    "PT1.5M", "PT1.5H", "P1.5D", "PT.5S", "PT1.S", "PT1,5S", "PT0.1234567S",
+    "+PT1M", "P-1D", "PT-1M", "--PT1M",
+    "pt1m", " PT1M", "PT1M ", "PT1M\n", "PT١M",
+])
+def test_timedelta_rejects_malformed_or_calendar_dependent_durations(wire):
+    with pytest.raises(ValueError, match="not an ISO 8601 duration"):
+        TIMEDELTA.decode(wire)
+
+
+@pytest.mark.parametrize("wire", ["P1000000000D", "-P1000000000D", "PT99999999999999999H"])
+def test_timedelta_rejects_out_of_range_durations_with_value_error(wire):
+    """`timedelta` raises `OverflowError`, which a caller catching `ValueError` would miss."""
+    with pytest.raises(ValueError, match="out of range"):
+        TIMEDELTA.decode(wire)
+
+
+@pytest.mark.parametrize("wire", [60, 1.5, None, ["PT1M"]])
+def test_timedelta_rejects_non_str_wire_value(wire):
+    """A bare number of seconds is exactly the legacy shape this codec replaces."""
+    with pytest.raises(TypeError, match="ISO 8601 duration str"):
+        TIMEDELTA.decode(wire)
+
+
+def test_timedelta_encodes_the_extremes():
+    assert TIMEDELTA.encode(timedelta.max) == "P999999999DT23H59M59.999999S"
+    assert TIMEDELTA.encode(timedelta.min) == "-P999999999D"
+    assert TIMEDELTA.decode(TIMEDELTA.encode(timedelta.min)) == timedelta.min
+    assert TIMEDELTA.decode(TIMEDELTA.encode(timedelta.max)) == timedelta.max
+
+
+@pytest.mark.parametrize("value", [60, 60.0, "PT1M", time(0, 1)])
+def test_timedelta_encode_rejects_other_types(value):
+    with pytest.raises(AssertionError, match="expected timedelta"):
+        TIMEDELTA.encode(value)
+
+
+def test_timedelta_attribute_round_trips_through_json():
+    timeout = Attribute("timeout", TIMEDELTA)
+    record = Record({timeout: timedelta(seconds=90)})
+    assert record.raw == {"timeout": "PT1M30S"}
+    assert Record.wrap(json.loads(json.dumps(record.raw)))[timeout] == timedelta(seconds=90)
+
+
+def test_timedelta_composes_with_the_container_constructors():
+    assert LIST(TIMEDELTA).encode([timedelta(hours=1), timedelta(0)]) == ["PT1H", "PT0S"]
+    assert SET(TIMEDELTA).encode({timedelta(days=1), timedelta(seconds=1)}) == ["PT1S", "P1D"]
+    assert DICT(TIMEDELTA).decode({"poll": "PT5M"}) == {"poll": timedelta(minutes=5)}
+
+
 def test_codec_module_is_the_complete_catalogue():
     """`flechtwerk.attribute.codec` is the one namespace holding every codec —
     the disambiguating import (`codec.DATE`) must never miss one the package
     exports, or an application with a colliding name has no way to reach it."""
     assert set(codec.__all__) == {
         "ANY", "BOOL", "BYTES", "Codec", "DATE", "DATETIME", "DECIMAL", "DICT", "Decoder", "Encoder",
-        "FLOAT", "INT", "LIST", "RECORD", "SET", "STR", "TIME", "TUPLE", "ZONE_INFO", "record_codec",
+        "FLOAT", "INT", "LIST", "RECORD", "SET", "STR", "TIME", "TIMEDELTA", "TUPLE", "ZONE_INFO", "record_codec",
     }
     package_codecs = {name for name in package.__all__ if isinstance(getattr(package, name), Codec)}
     assert package_codecs <= set(codec.__all__)

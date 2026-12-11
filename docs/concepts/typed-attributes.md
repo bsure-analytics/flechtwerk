@@ -49,7 +49,7 @@ The read distinction is carried by the **method**, not the declaration:
 
 Codecs are built from atoms and constructors:
 
-- **Atoms:** `STR`, `INT`, `BOOL`, `BYTES`, `DATE`, `FLOAT`, `DECIMAL`, `DATETIME`, `TIME`, `ZONE_INFO`, `RECORD`, `ANY`.
+- **Atoms:** `STR`, `INT`, `BOOL`, `BYTES`, `DATE`, `FLOAT`, `DECIMAL`, `DATETIME`, `TIME`, `TIMEDELTA`, `ZONE_INFO`, `RECORD`, `ANY`.
 - **Constructors:** `LIST(V)`, `SET(V)`, `TUPLE(V)`, `DICT(V)`.
 
 Nest them freely — `DICT(LIST(INT))`, `LIST(RECORD)`, and so on — and the whole tree is validated on every write.
@@ -59,6 +59,8 @@ Nest them freely — `DICT(LIST(INT))`, `LIST(RECORD)`, and so on — and the wh
 `ZONE_INFO` carries a `zoneinfo.ZoneInfo` as its IANA key (`"Europe/Berlin"`, `"UTC"`). Decoding is strict: an unknown key raises `ValueError`, and so does a key in the wrong case. `ZoneInfo("europe/berlin")` would load on a case-insensitive filesystem such as macOS and fail on Linux, so the codec rejects it everywhere. A fixed offset (`datetime.timezone`) is not a zone and does not encode. Like binary, a zone is never inferred: `ANY` refuses it, because its wire form would read back as a plain string. `ZoneInfo` reads the host's time zone database, falling back to the `tzdata` package — an image with neither rejects every key.
 
 `DECIMAL` carries a `decimal.Decimal` exactly, as a fixed-point JSON *string* (`"19.99"`). It is never a JSON number: Flechtwerk parses JSON into Python floats, so `19.99` would lose its precision before any codec saw it. Decoding is strict — only the canonical spelling is accepted, so `"1E+2"`, `"+5"`, `"05"`, `" 5"` and `"1_000"` are rejected, as are `NaN` and `Infinity`. Scale and sign are kept as written: `"1.00"` reads back as `Decimal("1.00")` and writes back as `"1.00"`. The codec never rounds; call `quantize` yourself. Like a zone, a decimal is never inferred — `ANY` refuses it. Use `DECIMAL` for values that are fractional by nature: rates, percentages, unit prices below a cent. For plain monetary amounts, prefer an `INT` in minor units (cents) beside a currency code — a downstream store aggregates an integer column natively, while a decimal string usually gets cast to a float on ingest.
+
+`TIMEDELTA` carries a `datetime.timedelta` as an ISO 8601 duration string (`"PT1M30S"`, `"P1D"`). Python has no parser for these in any version, so the codec brings its own, reading the XML Schema 1.1 `dayTimeDuration` subset: days, hours, minutes and seconds, a fraction on the seconds only and at most six digits (microseconds), optionally negative (`"-PT5M"`). Years, months and weeks are rejected — a month has no fixed length, so no `timedelta` can hold one. Unlike `DECIMAL`, decoding accepts every spelling of a value, because durations are typed by people: `"PT24H"` reads as one day and `"PT90S"` as a minute and a half. Encoding always writes the one canonical spelling (`"P1D"`, `"PT1M30S"`, zero as `"PT0S"`). Like a decimal, a duration is never inferred — `ANY` refuses it.
 
 ## Resolving Name Conflicts
 

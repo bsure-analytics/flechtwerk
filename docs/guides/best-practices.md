@@ -334,6 +334,10 @@ site. A few rules keep that boundary honest:
   values that are fractional by nature: rates, percentages, sub-cent unit
   prices. A JSON number is no substitute — Flechtwerk parses it as a float
   before any codec runs.
+- **A duration is a `TIMEDELTA`, not a number of seconds.** An `INT` named
+  `timeout_seconds` carries its unit in the key, where nothing checks it;
+  `TIMEDELTA` carries an ISO 8601 duration (`"PT30S"`, `"P1D"`) that says its
+  unit itself and decodes straight to a `timedelta`.
 - **Required by default; `optional=True` only when absence is meaningful.** A
   required attribute rejects `None` at the write site so a missing value can't
   land silently as JSON `null`.

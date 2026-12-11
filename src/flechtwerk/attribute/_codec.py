@@ -7,7 +7,7 @@ and `record.py` can reach the codec primitives without importing the public
 `record.py` and would otherwise close an import cycle.
 
 The catalogue is composable: atoms (`STR`, `INT`, `BOOL`, `BYTES`, `DATE`,
-`FLOAT`, `DECIMAL`, `DATETIME`, `TIME`, `ZONE_INFO`) are fixed leaves; constructors
+`FLOAT`, `DECIMAL`, `DATETIME`, `TIME`, `TIMEDELTA`, `ZONE_INFO`) are fixed leaves; constructors
 (`LIST`, `SET`, `TUPLE`, `DICT`) take an inner codec and return a
 parameterized container codec.
 Element validation is uniform — `LIST(STR).encode([1, 2, 3])` rejects
@@ -20,9 +20,10 @@ Naming convention: all atoms and constructors use uppercase identifiers
 matching the ALL_CAPS style of the typed-attribute call sites.
 """
 import base64
+import re
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import date, datetime, time
+from datetime import date, datetime, time, timedelta
 from decimal import Decimal, InvalidOperation
 from functools import cache
 from typing import Any, Final
@@ -182,6 +183,92 @@ def _encode_decimal(d: Decimal) -> str:
     return format(d, "f")
 
 
+_DAY_TIME_DURATION: Final = re.compile(
+    r"(?P<sign>-)?P(?!\Z)"
+    r"(?:(?P<days>[0-9]+)D)?"
+    r"(?:T(?=[0-9])(?:(?P<hours>[0-9]+)H)?(?:(?P<minutes>[0-9]+)M)?"
+    r"(?:(?P<seconds>[0-9]+)(?:\.(?P<fraction>[0-9]{1,6}))?S)?)?"
+)
+"""XML Schema 1.1 `dayTimeDuration`, with the fraction capped at microseconds."""
+
+
+def _decode_timedelta(v: Any) -> timedelta:
+    """Decoder for `TIMEDELTA` — an ISO 8601 duration of days, hours, minutes and seconds.
+
+    The grammar is XML Schema 1.1 `dayTimeDuration` (`-?PnDTnHnMn.nS`, every
+    component optional but at least one present, `T` only before a time
+    component), which is also what Java's `Duration.parse` reads without
+    per-component signs. Years, months and weeks are rejected: a year or a
+    month has no fixed length, so no `timedelta` holds one, and leaving weeks
+    out keeps the grammar a standard one rather than a private superset.
+
+    The fraction is allowed on the seconds only and capped at six digits —
+    microseconds are all a `timedelta` resolves, and a seventh digit would be
+    silently dropped (the `DATETIME` encoder's lossless argument). Digits are
+    ASCII: `[0-9]`, not `\\d`, which matches every Unicode digit.
+
+    Decoding is deliberately *not* injective: `"PT90S"`, `"PT1M30S"` and
+    `"PT1M30.000S"` all decode to one value and re-encode to the canonical
+    `"PT1M30S"`. This is the `DATETIME` call, not
+    the `BYTES` / `DECIMAL` one: a duration is written by people, in config
+    as much as on the wire, and `"PT24H"` is as legitimate a spelling of a
+    day as `"P1D"` — rejecting it would make the codec unusable where
+    durations are most often typed. A value that must survive a
+    decode/re-encode cycle byte for byte is written canonically in the first
+    place.
+
+    Every failure is a `ValueError` or `TypeError` — an out-of-range value
+    raises `OverflowError` from `timedelta`, which is converted, so a caller
+    rejecting bad payloads by catching `ValueError` sees it (the `ZONE_INFO`
+    argument).
+    """
+    if type(v) is not str:
+        raise TypeError(f"expected an ISO 8601 duration str, got {type(v).__name__}")
+    match = _DAY_TIME_DURATION.fullmatch(v)
+    if match is None:
+        raise ValueError(f"not an ISO 8601 duration of days, hours, minutes and seconds: {v!r}")
+    try:
+        magnitude = timedelta(
+            days=int(match["days"] or 0),
+            hours=int(match["hours"] or 0),
+            minutes=int(match["minutes"] or 0),
+            seconds=int(match["seconds"] or 0),
+            microseconds=int((match["fraction"] or "").ljust(6, "0")),
+        )
+    except OverflowError:
+        raise ValueError(f"duration out of range: {v!r}") from None
+    return -magnitude if match["sign"] else magnitude
+
+
+def _encode_timedelta(td: timedelta) -> str:
+    """Encoder for `TIMEDELTA` — the canonical `dayTimeDuration` spelling.
+
+    Each component is carried into the next larger unit, so the output is
+    unique per value: days, then hours below 24, minutes below 60, seconds
+    below 60 with the fraction trimmed of trailing zeros. Zero components are
+    left out, and zero itself is `"PT0S"`. A negative value is its magnitude
+    with a leading `-` (`timedelta(seconds=-90)` is `"-PT1M30S"`, not the
+    `-1 day, 23:58:30` that `timedelta` normalizes it to). Negating
+    `timedelta.min` stays in range, so every `timedelta` has a wire form.
+
+    Exact-type check (the `_validate` discipline).
+    """
+    assert type(td) is timedelta, f"expected timedelta, got {type(td).__name__}: {td!r}"
+    sign, magnitude = ("-", -td) if td < timedelta(0) else ("", td)
+    hours, remainder = divmod(magnitude.seconds, 3600)
+    minutes, seconds = divmod(remainder, 60)
+    fraction = f".{magnitude.microseconds:06d}".rstrip("0") if magnitude.microseconds else ""
+    day_part = f"{magnitude.days}D" if magnitude.days else ""
+    time_part = "".join((
+        f"{hours}H" if hours else "",
+        f"{minutes}M" if minutes else "",
+        f"{seconds}{fraction}S" if seconds or fraction else "",
+    ))
+    if not day_part and not time_part:
+        return "PT0S"
+    return sign + "P" + day_part + ("T" + time_part if time_part else "")
+
+
 @cache
 def _zone_keys() -> frozenset[str]:
     """The canonical IANA keys on this host, scanned once on first `ZONE_INFO` decode (~600 entries)."""
@@ -278,6 +365,20 @@ Like `BYTES` and `ZONE_INFO`, a `Decimal` is deliberately absent from the
 """
 DATETIME: Final = Codec[datetime](datetime.fromisoformat, _encode_datetime)
 TIME: Final = Codec[time](time.fromisoformat, time.isoformat)
+TIMEDELTA: Final = Codec[timedelta](_decode_timedelta, _encode_timedelta)
+"""Codec for `datetime.timedelta` as an ISO 8601 duration string (`"PT1M30S"`, `"P1D"`).
+
+The wire form is XML Schema 1.1 `dayTimeDuration`: days, hours, minutes and
+seconds down to microseconds, optionally negative. Years and months have no
+fixed length and are rejected. Decoding accepts every spelling of a value
+(`"PT24H"` reads as one day) and encoding writes the one canonical spelling
+(`"P1D"`). Neither the standard library nor any Python version ships an ISO
+8601 duration parser, so this codec carries its own.
+
+Like `BYTES`, `DECIMAL` and `ZONE_INFO`, a `timedelta` is deliberately absent
+from the `ANY` walker: its wire form is a plain string that would read back
+as text.
+"""
 ZONE_INFO: Final = Codec[ZoneInfo](_decode_zone_info, _encode_zone_info)
 """Codec for an IANA time zone (`Europe/Berlin`, `UTC`) as its key string.
 
