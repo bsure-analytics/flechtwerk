@@ -303,7 +303,7 @@ def tls_kafka_bootstrap(pki: Pki) -> Iterator[str]:
             super().tc_start()
 
     kafka = (
-        _TlsKafkaContainer("confluentinc/cp-kafka:8.4.0", listener_name="TLS", security_protocol="SSL")
+        _TlsKafkaContainer("confluentinc/cp-kafka:8.4.1", listener_name="TLS", security_protocol="SSL")
         .with_kraft()  # same image as conftest.py's plaintext broker
         .with_env("KAFKA_SSL_CLIENT_AUTH", "required")
         .with_env("KAFKA_SSL_KEYSTORE_LOCATION", "/etc/kafka/tls/keystore.pem")
